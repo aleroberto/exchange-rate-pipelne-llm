@@ -1,28 +1,42 @@
-# Ambiente virtual
-venv/
+# Secrets and local configuration
 .env
+.env.*
+!.env.example
 
-# Bytecode Python
+# Python environments and cache
+.venv/
+venv/
+env/
+ENV/
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
 
-# IDEs e editores
+# IDE and OS
 .vscode/
 .idea/
-
-# Logs e arquivos temporários
-*.log
-*.tmp
-
-# Dados gerados
-*.csv
-*.parquet
-
-# Streamlit cache (se usar)
-.streamlit/
-
-# Configurações do sistema
 .DS_Store
 Thumbs.db
+
+# Runtime logs and databases
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated pipeline outputs
+data/raw/
+data/silver/
+data/gold/
+src/data/
+*.parquet
+*.tmp
+
+# Streamlit local state
+.streamlit/
