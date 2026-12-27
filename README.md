@@ -6,7 +6,7 @@ Faz parte do MBA em Data Engineering – disciplina *Python Programming for Data
 
 ---
 
-## 📌 Funcionalidades
+## Funcionalidades
 - Ingestão de dados da API [ExchangeRate API](https://www.exchangerate-api.com/).
 - Armazenamento em camadas:
   - **Raw** → JSONs brutos (por data).
@@ -19,7 +19,7 @@ Faz parte do MBA em Data Engineering – disciplina *Python Programming for Data
 
 ---
 
-## 📂 Estrutura de Pastas
+## Estrutura de Pastas
 
 ```
 project/
@@ -52,7 +52,7 @@ project/
 
 
 
-## ⚙️ Configuração
+## Configuração
 
 1. Clone o repositório:
    ```bash
@@ -87,7 +87,7 @@ project/
 
 ---
 
-## ▶️ Execução do Pipeline
+## Execução do Pipeline
 
 1. **Ingestão** (salva JSON em `data/raw/`):
    ```bash
@@ -121,7 +121,7 @@ pytest -q
 ---
 
 
-## 📊 Outputs Esperados
+## Outputs Esperados
 
 - `data/gold/*.parquet` → dados finais limpos.
 - `data/gold/YYYY-MM-DD-insights.txt` → insights em linguagem natural gerados pela LLM.
@@ -136,9 +136,9 @@ Em relação ao Real hoje:
 
 ---
 
-## ▶️ Executando o pipeline
+## Executando o pipeline
 
-### 🟢 Ingestão
+### Ingestão
 
 ```bash
 python src/ingest.py --date YYYY-MM-DD
@@ -151,7 +151,7 @@ python src/ingest.py --date YYYY-MM-DD
 
 ---
 
-### 🔵 Transformação
+### Transformação
 
 ```bash
 python src/transform.py --date YYYY-MM-DD
@@ -171,7 +171,7 @@ python src/transform.py --date YYYY-MM-DD
 
 ---
 
-### 🟣 Carga final
+### Carga final
 
 ```bash
 python src/load.py --date YYYY-MM-DD
@@ -185,7 +185,7 @@ python src/load.py --date YYYY-MM-DD
 
 ---
 
-### 🧠 Enriquecimento com LLM
+###  Enriquecimento com LLM
 
 ```bash
 python src/llm_enrich.py --date YYYY-MM-DD
@@ -207,7 +207,7 @@ volatilidade > limiar. Compare com mês anterior e cite percentuais."
 
 ---
 
-## 📂 Estrutura dos arquivos Parquet
+## Estrutura dos arquivos Parquet
 
 - `date`: date  
 - `base_currency`: string  
@@ -231,7 +231,7 @@ volatilidade > limiar. Compare com mês anterior e cite percentuais."
 
 ---
 
-## 🧪 Testes
+## Testes
 
 - Testes unitários e de integração em `/tests/`.  
 - Cobertura mínima:  
@@ -242,7 +242,7 @@ volatilidade > limiar. Compare com mês anterior e cite percentuais."
 
 ---
 
-## 📊 Dashboard Streamlit
+## Dashboard Streamlit
 
 * Executa offline usando os arquivos existentes em `data/gold/`.
 * Lê **todos os Parquet** para mostrar evolução histórica.
