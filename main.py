@@ -1,60 +1,52 @@
+from __future__ import annotations
+
 import os
 import time
+from pathlib import Path
+
 import pandas as pd
-from datetime import datetime
+from dotenv import load_dotenv
+
 from src import ingest, transform, load, llm_enrich
 from src.logging_config import get_logger, get_run_id, log_metrics
 
-# ---------------------------
-# Inicialização do pipeline
-# ---------------------------
-run_id = get_run_id()
-logger = get_logger(run_id=run_id, service="pipeline")
-logger.info("pipeline_start", run_id=run_id)
+load_dotenv()
 
-def main():
-    start_time = time.time()
+
+def main() -> None:
+    run_id = get_run_id()
+    logger = get_logger(run_id=run_id, service="exchange-rate-pipeline")
+    started = time.perf_counter()
+    logger.info("pipeline_started")
+
     try:
-        # ---------------------------
-        # ETAPA 1: Ingestão
-        # ---------------------------
-        raw_file = ingest.fetch_exchange_rates(base_currency="USD")
-        logger.info("ingest_complete", arquivo=raw_file, run_id=run_id)
-        elapsed = time.time() - start_time
-        log_metrics(logger, "ingest", 1, elapsed)  # 1 arquivo processado
+        step = time.perf_counter()
+        raw_file = ingest.fetch_exchange_rates(base_currency=os.getenv("BASE_CURRENCY", "USD"))
+        log_metrics(logger, "ingest", 1, time.perf_counter() - step)
 
-        # ---------------------------
-        # ETAPA 2: Transformação
-        # ---------------------------
-        silver_file = transform.transform_file(raw_file, run_id=run_id)
-        elapsed = time.time() - start_time
-        log_metrics(logger, "transform_total", 1, elapsed)
+        step = time.perf_counter()
+        silver_file = transform.transform_file(raw_file)
+        silver_df = pd.read_parquet(silver_file)
+        log_metrics(logger, "transform", len(silver_df), time.perf_counter() - step)
 
-        # ---------------------------
-        # ETAPA 3: Carga
-        # ---------------------------
-        gold_file = load.aggregate_silver_files(run_id=run_id)
-        elapsed = time.time() - start_time
-        log_metrics(logger, "load_total", 1, elapsed)
+        step = time.perf_counter()
+        gold_file = load.aggregate_silver_files(run_id=run_id, date_str=Path(silver_file).stem)
+        if not gold_file:
+            raise RuntimeError("A etapa Gold não gerou um arquivo de saída.")
+        log_metrics(logger, "load", len(silver_df), time.perf_counter() - step)
 
-        # ---------------------------
-        # ETAPA 4: Enriquecimento LLM
-        # ---------------------------
-        df = pd.read_parquet(silver_file)
-        llm_summary = llm_enrich.enrich_with_llm(df, run_id=run_id, simulate_llm=True)
-        logger.info("llm_enrichment_complete", run_id=run_id, summary=llm_summary)
-
-    except Exception as e:
-        logger.error("pipeline_failed", run_id=run_id, error=str(e))
+        simulate = os.getenv("SIMULATE_LLM", "true").strip().lower() in {"1", "true", "yes", "sim"}
+        step = time.perf_counter()
+        summary = llm_enrich.enrich_with_llm(silver_df, run_id=run_id, simulate_llm=simulate)
+        logger.info("llm_enrichment_complete", summary=summary[:500])
+        log_metrics(logger, "llm_enrichment", 1, time.perf_counter() - step)
+        logger.info("pipeline_succeeded", raw_file=Path(raw_file).name, silver_file=Path(silver_file).name, gold_file=Path(gold_file).name)
+    except Exception:
+        logger.exception("pipeline_failed")
         raise
-
     finally:
-        elapsed = time.time() - start_time
-        logger.info(
-            "pipeline_end",
-            run_id=run_id,
-            elapsed_seconds=round(elapsed, 2)
-        )
+        logger.info("pipeline_finished", elapsed_seconds=round(time.perf_counter() - started, 3))
+
 
 if __name__ == "__main__":
     main()

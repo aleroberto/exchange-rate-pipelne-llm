@@ -1,81 +1,87 @@
-import os
-import json
-from datetime import datetime
-import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
-from dotenv import load_dotenv
-import structlog
-import argparse
+from __future__ import annotations
 
+import argparse
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+import structlog
+from dotenv import load_dotenv
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 load_dotenv()
 logger = structlog.get_logger()
-
+BASE_URL = os.getenv("EXCHANGE_BASE_URL", "https://v6.exchangerate-api.com/v6").rstrip("/")
 API_KEY = os.getenv("EXCHANGE_API_KEY")
-BASE_URL = os.getenv("EXCHANGE_BASE_URL")
-RAW_DIR = os.path.join(os.path.dirname(__file__), "../data/raw")
-os.makedirs(RAW_DIR, exist_ok=True)
+RAW_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 
-@retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=30))
-def fetch_exchange_rates(base_currency="USD"):
-    url = f"{BASE_URL}/{API_KEY}/latest/{base_currency}"
-    try:
-        response = requests.get(url, timeout=10)
-        timestamp = datetime.utcnow().isoformat()
-        metadata = {
-            "timestamp": timestamp,
-            "status_code": response.status_code,
-            "url": url
-        }
-        if response.status_code == 200:
-            data = response.json()
-            data["_metadata"] = metadata
 
-            now = datetime.utcnow()
-            filename = now.strftime("%Y-%m-%d.json")
-            filepath = os.path.join(RAW_DIR, filename)
-            if os.path.exists(filepath):
-                filename = now.strftime("%Y-%m-%d_%H%M%S.json")
-                filepath = os.path.join(RAW_DIR, filename)
+@retry(
+    retry=retry_if_exception_type(requests.RequestException),
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=1, min=2, max=30),
+)
+def fetch_exchange_rates(base_currency: str = "USD") -> str:
+    api_key = os.getenv("EXCHANGE_API_KEY") or API_KEY
+    base_url = os.getenv("EXCHANGE_BASE_URL", BASE_URL).rstrip("/")
+    if not api_key:
+        raise ValueError("Configure EXCHANGE_API_KEY no ambiente ou no arquivo .env.")
 
-            tmp_filepath = filepath + ".tmp"
-            with open(tmp_filepath, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_filepath, filepath)
+    currency = base_currency.strip().upper()
+    if len(currency) != 3 or not currency.isalpha():
+        raise ValueError("A moeda base deve ser um código ISO de três letras.")
 
-            logger.info("fetch_ok", service="ingest", arquivo=filepath)
-            return filepath
-        else:
-            logger.error("fetch_failed", service="ingest", status=response.status_code, url=url)
-            response.raise_for_status()
-    except requests.RequestException as e:
-        logger.error("fetch_exception", service="ingest", error=str(e))
-        raise
+    endpoint = f"{base_url}/{api_key}/latest/{currency}"
+    response = requests.get(endpoint, timeout=(5, 20))
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("result") not in (None, "success"):
+        raise ValueError("A API retornou uma resposta de erro.")
+    if not isinstance(payload.get("conversion_rates"), dict):
+        raise ValueError("A API retornou uma resposta sem conversion_rates válida.")
 
-def load_local_file(filepath: str):
-    """Carrega um arquivo JSON local de câmbio em DataFrame"""
+    retrieved_at = datetime.now(timezone.utc)
+    payload["_metadata"] = {
+        "timestamp": retrieved_at.isoformat(),
+        "status_code": response.status_code,
+        "endpoint": f"latest/{currency}",
+    }
+
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    filename = retrieved_at.strftime("%Y-%m-%d_%H%M%S_%f.json")
+    destination = RAW_DIR / filename
+    temporary = destination.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(destination)
+    logger.info("exchange_rates_ingested", file=filename, base_currency=currency)
+    return str(destination)
+
+
+def load_local_file(filepath: str | Path):
     import pandas as pd
 
-    if not os.path.exists(filepath):
-        raise FileNotFoundError(f"Arquivo não encontrado: {filepath}")
+    source = Path(filepath)
+    if not source.is_file():
+        raise FileNotFoundError(f"Arquivo não encontrado: {source}")
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    if isinstance(payload, list):
+        return pd.DataFrame(payload)
+    if isinstance(payload, dict) and isinstance(payload.get("conversion_rates"), dict):
+        return pd.DataFrame([
+            {"currency": code, "rate": rate}
+            for code, rate in payload["conversion_rates"].items()
+        ])
+    raise ValueError("Formato de arquivo não suportado.")
 
-    with open(filepath, "r", encoding="utf-8") as f:
-        data = json.load(f)
 
-    if isinstance(data, list):
-        return pd.DataFrame(data)
-    elif isinstance(data, dict) and "conversion_rates" in data:
-        rates = data["conversion_rates"]
-        return pd.DataFrame(
-            [{"currency": k, "rate": v} for k, v in rates.items()]
-        )
-    else:
-        raise ValueError("Formato de arquivo não suportado")
-    
-def main(date_str=None):
-    if not date_str:
-        date_str = datetime.utcnow().strftime("%Y-%m-%d")
-    
-    raw_file = fetch_exchange_rates(base_currency="USD")
-    print(f"Ingested file: {raw_file}")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Coleta cotações cambiais para a camada Raw.")
+    parser.add_argument("--base-currency", default="USD")
+    args = parser.parse_args()
+    print(fetch_exchange_rates(args.base_currency))
 
+
+if __name__ == "__main__":
+    main()
