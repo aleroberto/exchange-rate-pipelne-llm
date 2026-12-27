@@ -9,7 +9,7 @@ from pathlib import Path
 import requests
 import structlog
 from dotenv import load_dotenv
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 load_dotenv()
 logger = structlog.get_logger()
@@ -18,7 +18,11 @@ API_KEY = os.getenv("EXCHANGE_API_KEY")
 RAW_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=30))
+@retry(
+    retry=retry_if_exception_type(requests.RequestException),
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=1, min=2, max=30),
+)
 def fetch_exchange_rates(base_currency: str = "USD") -> str:
     api_key = os.getenv("EXCHANGE_API_KEY") or API_KEY
     base_url = os.getenv("EXCHANGE_BASE_URL", BASE_URL).rstrip("/")
