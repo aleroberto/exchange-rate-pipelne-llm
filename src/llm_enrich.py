@@ -1,119 +1,95 @@
-import os
-import json
+from __future__ import annotations
+
 import hashlib
-from datetime import datetime, timedelta
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
 import pandas as pd
 import structlog
 from dotenv import load_dotenv
-from decimal import Decimal
-from openai import OpenAI
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 load_dotenv()
-
 logger = structlog.get_logger()
+LOG_FILE = Path(__file__).resolve().parent.parent / "logs" / "llm_prompts.jsonl"
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-client = OpenAI(api_key=OPENAI_API_KEY)
 
-LOG_FILE = os.path.join(os.path.dirname(__file__), "../logs/llm_prompts.log")
-os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+def calculate_metrics(df: pd.DataFrame, window: int = 30) -> pd.DataFrame:
+    required = {"date", "target_currency", "rate"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Colunas ausentes para calcular métricas: {', '.join(sorted(missing))}")
 
-def log_prompt(prompt, run_id):
-    """Loga prompt e metadados para auditoria"""
-    prompt_hash = hashlib.md5(prompt.encode("utf-8")).hexdigest()
-    timestamp = datetime.utcnow().isoformat()
-    log_entry = {
-        "timestamp": timestamp,
+    data = df.copy()
+    data["date"] = pd.to_datetime(data["date"], errors="coerce")
+    data["rate"] = pd.to_numeric(data["rate"], errors="coerce")
+    data = data.dropna(subset=["date", "rate", "target_currency"])
+    data = data[data["rate"] > 0].sort_values(["target_currency", "date"])
+    if data.empty:
+        return pd.DataFrame(columns=["target_currency", "current_rate", "pct_change", "volatility"])
+
+    latest_date = data["date"].max()
+    current = data[data["date"] == latest_date][["target_currency", "rate"]].rename(
+        columns={"rate": "current_rate"}
+    ).set_index("target_currency")
+
+    prior = data[data["date"] < latest_date].sort_values("date").groupby("target_currency").tail(1)
+    prior = prior.set_index("target_currency")["rate"].rename("previous_rate")
+    result = current.join(prior, how="left")
+    result["pct_change"] = ((result["current_rate"] - result["previous_rate"]) / result["previous_rate"] * 100)
+    result["volatility"] = data.groupby("target_currency")["rate"].apply(
+        lambda values: values.pct_change().tail(window).std() * 100
+    )
+    result = result.reset_index()
+    result["abs_change"] = result["pct_change"].abs()
+    return result.sort_values("abs_change", ascending=False).head(5).drop(columns="abs_change")
+
+
+def generate_llm_prompt(metrics: pd.DataFrame) -> str:
+    records = metrics.where(pd.notna(metrics), None).to_dict(orient="records")
+    return (
+        "Analise os indicadores cambiais abaixo. Diferencie fatos observados de hipóteses, "
+        "não invente causas externas e sinalize quando não houver histórico suficiente. "
+        "Produza um resumo curto e até três pontos de atenção. Dados: "
+        + json.dumps(records, ensure_ascii=False, default=str)
+    )
+
+
+def _log_prompt(prompt: str, run_id: str) -> None:
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "run_id": run_id,
-        "prompt_hash": prompt_hash,
-        "prompt": prompt
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
     }
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(log_entry) + "\n")
+    with LOG_FILE.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-def calculate_metrics(df, N=30):
-    """Calcula pct_change, volatilidade e top movers"""
-    df['date'] = pd.to_datetime(df['date'])
-    df.sort_values(by=['target_currency', 'date'], inplace=True)
-    
-    last_date = df['date'].max()
-    current = df[df['date'] == last_date][['target_currency', 'rate']].set_index('target_currency')
 
-    month_ago = last_date - pd.DateOffset(months=1)
-    past_month_data = df[(df['date'] >= month_ago.replace(day=1)) & 
-                         (df['date'] <= month_ago.replace(day=28))]
-    past_avg = past_month_data.groupby('target_currency')['rate'].mean()
-
-    pct_change = ((current['rate'] - past_avg) / past_avg * 100).fillna(0)
-
-    volatility = df.groupby('target_currency').apply(
-        lambda x: x.sort_values('date').tail(N)['rate'].pct_change().std() * 100
-    )
-
-    metrics = pd.DataFrame({
-        'current_price': current['rate'],
-        'pct_change': pct_change,
-        'volatility': volatility
-    }).reset_index()
-
-    top_movers = metrics.reindex(metrics['pct_change'].abs().sort_values(ascending=False).index).head(5)
-    
-    return top_movers
-
-def generate_llm_prompt(top_movers):
-    """Gera prompt formatado para o LLM"""
-    summary_json = top_movers.to_dict(orient='records')
-    prompt = (
-        f"Você é um analista financeiro. Receba estes dados agregados em JSON: {json.dumps(summary_json)} "
-        "e gere um resumo executivo curto (3 frases) orientado a negócios, 3 insights acionáveis e um alerta se "
-        "volatilidade > limiar. Explique comparando com o mês passado e cite percentuais."
-    )
-    return prompt
-
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
-def call_llm(prompt, run_id):
-    """Chama a API do LLM e retorna resposta, com retry"""
-    log_prompt(prompt, run_id)
-
-    response = client.chat.completions.create(
-        model="gpt-3.5-turbo",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.7,
-        max_tokens=500
-    )
-    text = response.choices[0].message.content.strip()
-
-    if not text:
-        prompt_reduced = prompt[:2000]
-        return call_llm(prompt_reduced, run_id)
-    
-    return text
-
-def enrich_with_llm(df, run_id, simulate_llm=True):
-    """
-    Função principal para calcular métricas e gerar insights do LLM.
-    Se simulate_llm=True, retorna resposta fake para desenvolvimento.
-    """
-    top_movers = calculate_metrics(df)
-    
+def enrich_with_llm(df: pd.DataFrame, run_id: str, simulate_llm: bool = True) -> str:
+    metrics = calculate_metrics(df)
+    prompt = generate_llm_prompt(metrics)
     if simulate_llm:
-        # Retorno fake durante desenvolvimento
-        llm_response = (
-            "Resumo executivo simulado: "
-            "1) Moeda X subiu 2% em relação ao mês passado; "
-            "2) Moeda Y teve volatilidade alta; "
-            "3) Atenção para a moeda Z com tendência de queda."
-        )
-        logger.info(
-            "llm_enrichment_fake", 
-            run_id=run_id, 
-            top_movers=list(top_movers['target_currency'])
-        )
-        return llm_response
-    
-    # Código real para chamar o LLM
-    prompt = generate_llm_prompt(top_movers)
-    llm_response = call_llm(prompt, run_id)
-    logger.info("llm_enrichment_ok", run_id=run_id, top_movers=list(top_movers['target_currency']))
-    return llm_response
+        logger.info("llm_simulation", run_id=run_id, currencies=metrics.get("target_currency", pd.Series(dtype=str)).tolist())
+        return "Simulação: métricas calculadas localmente; nenhuma chamada externa foi realizada."
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY não configurada. Use SIMULATE_LLM=true ou informe a chave.")
+
+    from openai import OpenAI
+
+    _log_prompt(prompt, run_id)
+    client = OpenAI(api_key=api_key)
+    response = client.chat.completions.create(
+        model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2,
+        max_tokens=350,
+    )
+    content = response.choices[0].message.content
+    if not content:
+        raise RuntimeError("O provedor de LLM retornou uma resposta vazia.")
+    logger.info("llm_enrichment_complete", run_id=run_id, model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
+    return content.strip()
