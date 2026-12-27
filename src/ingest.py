@@ -20,19 +20,22 @@ RAW_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 
 @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=30))
 def fetch_exchange_rates(base_currency: str = "USD") -> str:
-    if not API_KEY:
+    api_key = os.getenv("EXCHANGE_API_KEY") or API_KEY
+    base_url = os.getenv("EXCHANGE_BASE_URL", BASE_URL).rstrip("/")
+    if not api_key:
         raise ValueError("Configure EXCHANGE_API_KEY no ambiente ou no arquivo .env.")
 
     currency = base_currency.strip().upper()
     if len(currency) != 3 or not currency.isalpha():
         raise ValueError("A moeda base deve ser um código ISO de três letras.")
 
-    endpoint = f"{BASE_URL}/{API_KEY}/latest/{currency}"
+    endpoint = f"{base_url}/{api_key}/latest/{currency}"
     response = requests.get(endpoint, timeout=(5, 20))
     response.raise_for_status()
     payload = response.json()
-
-    if payload.get("result") not in (None, "success") or not isinstance(payload.get("conversion_rates"), dict):
+    if not isinstance(payload, dict) or payload.get("result") not in (None, "success"):
+        raise ValueError("A API retornou uma resposta de erro.")
+    if not isinstance(payload.get("conversion_rates"), dict):
         raise ValueError("A API retornou uma resposta sem conversion_rates válida.")
 
     retrieved_at = datetime.now(timezone.utc)
@@ -48,7 +51,6 @@ def fetch_exchange_rates(base_currency: str = "USD") -> str:
     temporary = destination.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(destination)
-
     logger.info("exchange_rates_ingested", file=filename, base_currency=currency)
     return str(destination)
 
@@ -59,7 +61,6 @@ def load_local_file(filepath: str | Path):
     source = Path(filepath)
     if not source.is_file():
         raise FileNotFoundError(f"Arquivo não encontrado: {source}")
-
     payload = json.loads(source.read_text(encoding="utf-8"))
     if isinstance(payload, list):
         return pd.DataFrame(payload)
